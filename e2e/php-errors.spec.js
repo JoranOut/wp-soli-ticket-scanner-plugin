@@ -13,8 +13,12 @@
  * cannot turn CI red.
  */
 
-const { test, expect } = require( '@playwright/test' );
+const { expect } = require( '@playwright/test' );
 const {
+	test,
+	createFixture,
+	tokenFor,
+	API,
 	expectNoPhpDiagnostics,
 	expectNoPhpDiagnosticsInBody,
 	eventIdBySlug,
@@ -32,7 +36,7 @@ test.describe( 'the public scanner renders without PHP errors', () => {
 
 		// Assert the template really rendered before asserting on its absence
 		// of errors — an empty or redirected document would pass vacuously.
-		await expect( page.locator( '#scanner-screen' ) ).toBeVisible( {
+		await expect( page.locator( '#scanner-disabled' ) ).toBeVisible( {
 			timeout: 10000,
 		} );
 		await expectNoPhpDiagnostics( page );
@@ -53,11 +57,7 @@ test.describe( 'the public scanner renders without PHP errors', () => {
 			timeout: 10000,
 		} );
 
-		const pinInputs = page.locator( '#pin-inputs input' );
-		await pinInputs.nth( 0 ).fill( '1' );
-		await pinInputs.nth( 1 ).fill( '2' );
-		await pinInputs.nth( 2 ).fill( '3' );
-		await pinInputs.nth( 3 ).fill( '4' );
+		await page.locator( '#pin-input' ).fill( '1234' );
 		await page.locator( '#pin-submit' ).click();
 
 		await expect( page.locator( '#scanner-screen' ) ).toBeVisible( {
@@ -107,11 +107,12 @@ test.describe( 'the REST routes respond without PHP errors', () => {
 		);
 	} );
 
-	test( 'POST /verify-pin with an incorrect PIN', async ( { request } ) => {
-		const eventId = await eventIdBySlug( request, 'test-gala' );
+	test( 'POST /verify-pin with an incorrect PIN', async ( { request, admin } ) => {
+		// An event of its own: failed PINs are counted per event.
+		const { event_id: eventId } = await createFixture( admin, { pin: '246810' } );
 		const response = await request.post(
 			'/wp-json/soli_ticket_scanner/v1/verify-pin',
-			{ data: { event_id: eventId, pin: '0000' } }
+			{ data: { event_id: eventId, pin: '000000' } }
 		);
 
 		expect( response.status() ).toBe( 403 );
@@ -133,6 +134,45 @@ test.describe( 'the REST routes respond without PHP errors', () => {
 			response,
 			'POST /verify-pin (correct)'
 		);
+	} );
+} );
+
+test.describe( 'the ticket routes respond without PHP errors', () => {
+	test( 'POST /lookup and /checkin, with and without a valid token', async ( {
+		request,
+		admin,
+	} ) => {
+		const { event_id: eventId, attendees } = await createFixture( admin, {
+			pin: '246810',
+			attendees: [ { etn_name: 'Jan', etn_unique_ticket_id: 'T-1' } ],
+		} );
+		const token = await tokenFor( request, eventId, '246810' );
+		const data = { event_id: eventId, attendee_id: attendees[ 0 ], ticket_id: 'T-1' };
+
+		for ( const route of [ 'lookup', 'checkin' ] ) {
+			const refused = await request.post( `${ API }/${ route }`, { data } );
+			expect( refused.status() ).toBe( 401 );
+			await expectNoPhpDiagnosticsInBody( refused, `POST /${ route } (no token)` );
+
+			const accepted = await request.post( `${ API }/${ route }`, {
+				data: { ...data, token },
+			} );
+			expect( accepted.status() ).toBe( 200 );
+			await expectNoPhpDiagnosticsInBody( accepted, `POST /${ route }` );
+		}
+	} );
+
+	test( 'the PIN route for the event editor', async ( { admin } ) => {
+		const { event_id: eventId } = await createFixture( admin, {} );
+		const route = `${ API }/events/${ eventId }/pin`;
+
+		const saved = await admin.post( route, { data: { pin: '246810' } } );
+		expect( saved.status() ).toBe( 200 );
+		await expectNoPhpDiagnosticsInBody( saved, 'POST /events/{id}/pin' );
+
+		const read = await admin.get( route );
+		expect( read.status() ).toBe( 200 );
+		await expectNoPhpDiagnosticsInBody( read, 'GET /events/{id}/pin' );
 	} );
 } );
 

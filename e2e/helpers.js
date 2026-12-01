@@ -10,7 +10,7 @@
  */
 
 const path = require( 'path' );
-const { expect } = require( '@playwright/test' );
+const { test: base, expect } = require( '@playwright/test' );
 
 const ADMIN_USER = 'admin';
 const ADMIN_PASSWORD = 'password';
@@ -43,6 +43,7 @@ const ADMIN_STORAGE_STATE = path.join( __dirname, '.auth', 'admin.json' );
  *   - wp-soli-ticket-scanner.php  bootstrap
  *   - includes/class-rewrite.php  /scanner/{slug} route + template include
  *   - includes/class-rest-api.php REST routes
+ *   - includes/class-access.php   PIN rules and session tokens
  *   - includes/class-validator.php, class-rate-limiter.php  scan pipeline
  *   - includes/class-admin-fields.php  wp-admin PIN field
  *   - templates/scanner-page.php  the standalone front-end document
@@ -50,7 +51,7 @@ const ADMIN_STORAGE_STATE = path.join( __dirname, '.auth', 'admin.json' );
  */
 const PLUGIN_PHP_FILES =
 	'wp-soli-ticket-scanner\\.php|' +
-	'class-(?:rewrite|rest-api|validator|rate-limiter|admin-fields)\\.php|' +
+	'class-(?:access|rewrite|rest-api|validator|rate-limiter|admin-fields)\\.php|' +
 	'scanner-page\\.php|' +
 	'updater\\.php';
 
@@ -201,7 +202,103 @@ async function eventIdBySlug( request, slug ) {
 	return events[ 0 ].id;
 }
 
+const API = '/wp-json/soli_ticket_scanner/v1';
+
+/**
+ * An API client logged in as the administrator, for arranging fixtures. The
+ * requests under test stay anonymous: they use the spec's own `request`.
+ *
+ * @param {import('@playwright/test').PlaywrightWorkerArgs['playwright']} playwright
+ * @param {string}                                                        baseURL
+ * @return {Promise<import('@playwright/test').APIRequestContext>} Client that sends the REST nonce.
+ */
+async function adminApi( playwright, baseURL ) {
+	const cookies = await playwright.request.newContext( {
+		baseURL,
+		storageState: ADMIN_STORAGE_STATE,
+	} );
+	const nonce = (
+		await ( await cookies.get( '/wp-admin/admin-ajax.php?action=rest-nonce' ) ).text()
+	).trim();
+	await cookies.dispose();
+
+	return playwright.request.newContext( {
+		baseURL,
+		storageState: ADMIN_STORAGE_STATE,
+		extraHTTPHeaders: { 'X-WP-Nonce': nonce },
+	} );
+}
+
+/**
+ * Creates an event of its own for one test, through the e2e-only route in
+ * e2e/mu-plugins. Rate-limit counters are per event, so sharing a seeded
+ * event between tests that fail a PIN on purpose would lock the others out.
+ *
+ * @param {import('@playwright/test').APIRequestContext} admin Client from adminApi().
+ * @param {Object}                                      data  status, pin or raw_pin, attendees.
+ * @return {Promise<{event_id: number, slug: string, attendees: number[]}>} The fixture.
+ */
+async function createFixture( admin, data ) {
+	const response = await admin.post( '/wp-json/soli-e2e/v1/fixture', { data } );
+	if ( ! response.ok() ) {
+		throw new Error( `Could not create fixture: ${ response.status() } ${ await response.text() }` );
+	}
+	return response.json();
+}
+
+/**
+ * Exchanges a PIN for a session token.
+ *
+ * @param {import('@playwright/test').APIRequestContext} request
+ * @param {number}                                      eventId
+ * @param {string}                                      pin
+ * @return {Promise<string>} The token.
+ */
+async function tokenFor( request, eventId, pin ) {
+	const response = await request.post( `${ API }/verify-pin`, {
+		data: { event_id: eventId, pin },
+	} );
+	expect( response.status() ).toBe( 200 );
+	return ( await response.json() ).token;
+}
+
+/** `test` with an `admin` fixture: the client from adminApi(). */
+const test = base.extend( {
+	admin: async ( { playwright, baseURL }, use ) => {
+		const admin = await adminApi( playwright, baseURL );
+		await use( admin );
+		await admin.dispose();
+	},
+} );
+
+/**
+ * Replaces the QR library with a stand-in, so a spec can hand the scanner a
+ * decoded QR payload through `window.__scan( data )` without a camera.
+ *
+ * @param {import('@playwright/test').Page} page
+ */
+async function fakeQrScanner( page ) {
+	await page.route( '**/qr-scanner.min.js*', ( route ) =>
+		route.fulfill( {
+			contentType: 'application/javascript',
+			body: `window.QrScanner = class {
+				constructor( video, onDecode ) { window.__scan = ( data ) => onDecode( { data } ); }
+				start() { return Promise.resolve(); }
+				pause() {}
+				stop() {}
+				destroy() { window.__scan = null; }
+			};`,
+		} )
+	);
+}
+
 module.exports = {
+	test,
+	fakeQrScanner,
+	API,
+	adminApi,
+	createFixture,
+	tokenFor,
 	ADMIN_USER,
 	ADMIN_PASSWORD,
 	ADMIN_STORAGE_STATE,

@@ -49,14 +49,10 @@ class Rest_API {
 				'callback'            => array( $this, 'verify_pin' ),
 				'permission_callback' => '__return_true',
 				'args'                => array(
-					'event_id' => array(
-						'required'          => true,
-						'validate_callback' => array( $this, 'validate_event_id' ),
-						'sanitize_callback' => 'absint',
-					),
-					'pin' => array(
-						'required'          => true,
-						'sanitize_callback' => 'sanitize_text_field',
+					'event_id' => $this->get_event_id_arg(),
+					'pin'      => array(
+						'required' => true,
+						'type'     => 'string',
 					),
 				),
 			)
@@ -83,6 +79,40 @@ class Rest_API {
 				'args'                => $this->get_ticket_args(),
 			)
 		);
+
+		register_rest_route(
+			self::NAMESPACE,
+			'/events/(?P<event_id>\d+)/pin',
+			array(
+				array(
+					'methods'             => 'GET',
+					'callback'            => array( $this, 'get_admin_pin' ),
+					'permission_callback' => array( $this, 'can_edit_event' ),
+				),
+				array(
+					'methods'             => 'POST',
+					'callback'            => array( $this, 'update_admin_pin' ),
+					'permission_callback' => array( $this, 'can_edit_event' ),
+					'args'                => array(
+						'pin' => array(
+							'required'          => true,
+							'type'              => 'string',
+							'validate_callback' => static function ( $value ) {
+								return '' === $value || Access::is_valid_pin( $value );
+							},
+						),
+					),
+				),
+			)
+		);
+	}
+
+	private function get_event_id_arg(): array {
+		return array(
+			'required'          => true,
+			'validate_callback' => array( $this, 'validate_event_id' ),
+			'sanitize_callback' => 'absint',
+		);
 	}
 
 	/**
@@ -90,54 +120,76 @@ class Rest_API {
 	 */
 	private function get_ticket_args(): array {
 		return array(
-			'event_id' => array(
-				'required'          => true,
-				'validate_callback' => array( $this, 'validate_event_id' ),
-				'sanitize_callback' => 'absint',
-			),
+			'event_id'    => $this->get_event_id_arg(),
 			'attendee_id' => array(
 				'required'          => true,
 				'sanitize_callback' => 'absint',
 			),
-			'ticket_id' => array(
-				'required'          => true,
-				'sanitize_callback' => 'sanitize_text_field',
+			'ticket_id'   => array(
+				'required' => true,
+				'type'     => 'string',
 			),
-			'pin' => array(
-				'required'          => false,
-				'sanitize_callback' => 'sanitize_text_field',
+			// Not required here: a missing token is answered with 401 by check_token().
+			'token'       => array(
+				'type' => 'string',
 			),
 		);
 	}
 
 	/**
-	 * Validate that an event ID corresponds to an existing etn post.
+	 * Validate that an event ID corresponds to a published etn post.
 	 */
 	public function validate_event_id( $value ): bool {
-		$event = get_post( absint( $value ) );
-		return $event && 'etn' === $event->post_type;
+		return is_scalar( $value ) && null !== Access::get_event( absint( $value ) );
+	}
+
+	public function can_edit_event( \WP_REST_Request $request ): bool {
+		$event = get_post( absint( $request->get_param( 'event_id' ) ) );
+
+		return $event && 'etn' === $event->post_type && current_user_can( 'edit_post', $event->ID );
 	}
 
 	/**
-	 * Verify PIN server-side. Returns WP_REST_Response with error on failure, or null on success.
+	 * Returns an error response unless the request carries a valid session token.
 	 */
-	private function check_pin( \WP_REST_Request $request ): ?\WP_REST_Response {
-		$event_id   = $request->get_param( 'event_id' );
-		$pin        = $request->get_param( 'pin' );
-		$stored_pin = get_post_meta( $event_id, '_soli_scanner_pin', true );
+	private function check_token( \WP_REST_Request $request ): ?\WP_REST_Response {
+		$event_id = $request->get_param( 'event_id' );
 
-		if ( ! empty( $stored_pin ) && ( empty( $pin ) || $pin !== $stored_pin ) ) {
-			return new \WP_REST_Response(
-				array(
-					'status'   => 'error',
-					'message'  => __( 'Invalid PIN.', 'soli-ticket-scanner' ),
-					'attendee' => null,
-				),
-				403
-			);
+		if ( '' === Access::get_pin( $event_id ) ) {
+			return $this->scanner_disabled_response();
 		}
 
-		return null;
+		$state = Access::check_token( $event_id, $request->get_param( 'token' ) );
+
+		if ( Access::TOKEN_VALID === $state ) {
+			return null;
+		}
+
+		// An expired token was genuine once, so it is not counted as a guess.
+		if ( Access::TOKEN_INVALID === $state ) {
+			$this->rate_limiter->record_failure( $event_id );
+		}
+
+		return new \WP_REST_Response(
+			array(
+				'status'   => 'error',
+				'message'  => __( 'Session expired. Enter the PIN again.', 'soli-ticket-scanner' ),
+				'attendee' => null,
+			),
+			401
+		);
+	}
+
+	private function scanner_disabled_response(): \WP_REST_Response {
+		return new \WP_REST_Response(
+			array(
+				'valid'    => false,
+				'status'   => 'error',
+				'message'  => __( 'The scanner is not enabled for this event.', 'soli-ticket-scanner' ),
+				'attendee' => null,
+			),
+			403
+		);
 	}
 
 	/**
@@ -147,9 +199,9 @@ class Rest_API {
 	 */
 	public function get_event_info( \WP_REST_Request $request ) {
 		$event_id = $request->get_param( 'event_id' );
-		$event    = get_post( $event_id );
+		$event    = Access::get_event( $event_id );
 
-		if ( ! $event || 'etn' !== $event->post_type ) {
+		if ( ! $event ) {
 			return new \WP_Error(
 				'soli_ticket_scanner_event_not_found',
 				__( 'Event not found.', 'soli-ticket-scanner' ),
@@ -157,15 +209,12 @@ class Rest_API {
 			);
 		}
 
-		$pin          = get_post_meta( $event_id, '_soli_scanner_pin', true );
-		$event_date   = get_post_meta( $event_id, 'etn_start_date', true );
-
 		return new \WP_REST_Response(
 			array(
-				'event_id'     => $event_id,
-				'event_title'  => $event->post_title,
-				'event_date'   => $event_date,
-				'pin_required' => ! empty( $pin ),
+				'event_id'        => $event_id,
+				'event_title'     => $event->post_title,
+				'event_date'      => get_post_meta( $event_id, 'etn_start_date', true ),
+				'scanner_enabled' => '' !== Access::get_pin( $event_id ),
 			),
 			200
 		);
@@ -176,10 +225,12 @@ class Rest_API {
 	 */
 	public function verify_pin( \WP_REST_Request $request ): \WP_REST_Response {
 		$event_id = $request->get_param( 'event_id' );
-		$pin      = $request->get_param( 'pin' );
 
-		// Check rate limiting
-		if ( $this->rate_limiter->is_locked_out( $event_id ) ) {
+		if ( '' === Access::get_pin( $event_id ) ) {
+			return $this->scanner_disabled_response();
+		}
+
+		if ( ! $this->rate_limiter->claim_attempt( $event_id ) ) {
 			return new \WP_REST_Response(
 				array(
 					'valid'   => false,
@@ -189,81 +240,89 @@ class Rest_API {
 			);
 		}
 
-		$stored_pin = get_post_meta( $event_id, '_soli_scanner_pin', true );
-
-		// If no PIN is set, access is open
-		if ( empty( $stored_pin ) ) {
+		if ( ! Access::pin_matches( $event_id, $request->get_param( 'pin' ) ) ) {
 			return new \WP_REST_Response(
 				array(
-					'valid'   => true,
-					'message' => __( 'No PIN required.', 'soli-ticket-scanner' ),
+					'valid'   => false,
+					'message' => __( 'Incorrect PIN.', 'soli-ticket-scanner' ),
 				),
-				200
+				403
 			);
 		}
 
-		if ( $pin === $stored_pin ) {
-			$this->rate_limiter->reset( $event_id );
+		$this->rate_limiter->release( $event_id );
 
-			return new \WP_REST_Response(
-				array(
-					'valid'   => true,
-					'message' => __( 'PIN verified.', 'soli-ticket-scanner' ),
-				),
-				200
-			);
-		}
-
-		$this->rate_limiter->record_failed_attempt( $event_id );
-		$remaining = $this->rate_limiter->remaining_attempts( $event_id );
-
-		return new \WP_REST_Response(
+		$response = new \WP_REST_Response(
 			array(
-				'valid'              => false,
-				'message'            => __( 'Incorrect PIN.', 'soli-ticket-scanner' ),
-				'remaining_attempts' => $remaining,
+				'valid'      => true,
+				'message'    => __( 'PIN verified.', 'soli-ticket-scanner' ),
+				'token'      => Access::issue_token( $event_id ),
+				'expires_in' => Access::TOKEN_LIFETIME,
 			),
-			403
+			200
 		);
+		$response->header( 'Cache-Control', 'no-store' );
+
+		return $response;
 	}
 
 	/**
 	 * POST /lookup — Read-only ticket info, no check-in.
 	 */
 	public function lookup_ticket( \WP_REST_Request $request ): \WP_REST_Response {
-		$pin_error = $this->check_pin( $request );
-		if ( $pin_error ) {
-			return $pin_error;
-		}
-
-		$result = $this->validator->lookup_ticket(
-			$request->get_param( 'attendee_id' ),
-			$request->get_param( 'ticket_id' ),
-			$request->get_param( 'event_id' )
-		);
-
-		$status_code = 'error' === $result['status'] ? 400 : 200;
-
-		return new \WP_REST_Response( $result, $status_code );
+		return $this->ticket_response( $request, 'lookup_ticket' );
 	}
 
 	/**
 	 * POST /checkin — Actually check in the ticket.
 	 */
 	public function checkin_ticket( \WP_REST_Request $request ): \WP_REST_Response {
-		$pin_error = $this->check_pin( $request );
-		if ( $pin_error ) {
-			return $pin_error;
+		return $this->ticket_response( $request, 'checkin_ticket' );
+	}
+
+	private function ticket_response( \WP_REST_Request $request, string $method ): \WP_REST_Response {
+		$token_error = $this->check_token( $request );
+		if ( $token_error ) {
+			return $token_error;
 		}
 
-		$result = $this->validator->checkin_ticket(
+		$result = $this->validator->$method(
 			$request->get_param( 'attendee_id' ),
 			$request->get_param( 'ticket_id' ),
 			$request->get_param( 'event_id' )
 		);
 
-		$status_code = 'error' === $result['status'] ? 400 : 200;
+		return new \WP_REST_Response( $result, 'error' === $result['status'] ? 400 : 200 );
+	}
 
-		return new \WP_REST_Response( $result, $status_code );
+	/**
+	 * GET /events/{event_id}/pin — for the event editor, requires edit_post.
+	 */
+	public function get_admin_pin( \WP_REST_Request $request ): \WP_REST_Response {
+		$event_id = absint( $request->get_param( 'event_id' ) );
+
+		return new \WP_REST_Response(
+			array(
+				'pin'         => Access::get_pin( $event_id ),
+				'scanner_url' => home_url( '/scanner/' . get_post_field( 'post_name', $event_id ) . '/' ),
+			),
+			200
+		);
+	}
+
+	/**
+	 * POST /events/{event_id}/pin — an empty PIN switches the scanner off.
+	 */
+	public function update_admin_pin( \WP_REST_Request $request ): \WP_REST_Response {
+		$event_id = absint( $request->get_param( 'event_id' ) );
+		$pin      = $request->get_param( 'pin' );
+
+		if ( '' === $pin ) {
+			delete_post_meta( $event_id, Access::PIN_META );
+		} else {
+			update_post_meta( $event_id, Access::PIN_META, $pin );
+		}
+
+		return $this->get_admin_pin( $request );
 	}
 }

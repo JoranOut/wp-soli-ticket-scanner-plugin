@@ -6,85 +6,152 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/**
+ * Counts failed PIN and token checks per event, once per client address and
+ * once for the event as a whole, so rotating addresses does not reset the count.
+ * Counters are rows in the options table, incremented in a single SQL statement.
+ */
 class Rate_Limiter {
 
-	private const MAX_ATTEMPTS    = 5;
-	private const LOCKOUT_SECONDS = 300; // 5 minutes
+	public const MAX_PER_CLIENT = 5;
+	public const MAX_PER_EVENT  = 20;
+	public const WINDOW_SECONDS = 600;
 
-	/**
-	 * Check if the current request is rate-limited.
-	 *
-	 * @param int $event_id The event post ID.
-	 * @return bool True if locked out, false if allowed.
-	 */
-	public function is_locked_out( int $event_id ): bool {
-		$key      = $this->get_transient_key( $event_id );
-		$attempts = (int) get_transient( $key );
+	private const PREFIX = 'soli_scanner_rl_';
 
-		return $attempts >= self::MAX_ATTEMPTS;
+	private int $window;
+
+	public function __construct() {
+		$this->window = intdiv( time(), self::WINDOW_SECONDS );
 	}
 
 	/**
-	 * Record a failed PIN attempt.
+	 * Claim one PIN attempt before the PIN is compared, so parallel requests
+	 * cannot all slip under the limit. Call release() when the PIN was right.
 	 *
-	 * @param int $event_id The event post ID.
+	 * @return bool False when the client or the event is over its limit.
 	 */
-	public function record_failed_attempt( int $event_id ): void {
-		$key      = $this->get_transient_key( $event_id );
-		$attempts = (int) get_transient( $key );
+	public function claim_attempt( int $event_id ): bool {
+		$this->record_failure( $event_id );
 
-		set_transient( $key, $attempts + 1, self::LOCKOUT_SECONDS );
+		return ! $this->is_locked_out( $event_id, 1 );
+	}
+
+	public function release( int $event_id ): void {
+		global $wpdb;
+
+		foreach ( $this->keys( $event_id, $this->window ) as $key ) {
+			$wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = GREATEST( CAST( option_value AS SIGNED ) - 1, 0 ) WHERE option_name = %s",
+					$key
+				)
+			);
+		}
+	}
+
+	public function record_failure( int $event_id ): void {
+		global $wpdb;
+
+		foreach ( $this->keys( $event_id, $this->window ) as $key ) {
+			$wpdb->query(
+				$wpdb->prepare(
+					"INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '1', 'off')
+					ON DUPLICATE KEY UPDATE option_value = CAST( option_value AS SIGNED ) + 1",
+					$key
+				)
+			);
+		}
+
+		$this->delete_old_windows();
 	}
 
 	/**
-	 * Reset attempts after successful verification.
-	 *
-	 * @param int $event_id The event post ID.
+	 * @param int $allowance Attempts already claimed by the current request.
 	 */
-	public function reset( int $event_id ): void {
-		$key = $this->get_transient_key( $event_id );
-		delete_transient( $key );
+	public function is_locked_out( int $event_id, int $allowance = 0 ): bool {
+		list( $client, $event ) = $this->counts( $event_id );
+
+		return $client - $allowance >= self::MAX_PER_CLIENT || $event - $allowance >= self::MAX_PER_EVENT;
 	}
 
 	/**
-	 * Get remaining attempts before lockout.
+	 * Client and event counts over the current and the previous window, which
+	 * keeps a burst across a window boundary from doubling the limit.
 	 *
-	 * @param int $event_id The event post ID.
-	 * @return int Remaining attempts.
+	 * @return int[] Client count, event count.
 	 */
-	public function remaining_attempts( int $event_id ): int {
-		$key      = $this->get_transient_key( $event_id );
-		$attempts = (int) get_transient( $key );
+	private function counts( int $event_id ): array {
+		global $wpdb;
 
-		return max( 0, self::MAX_ATTEMPTS - $attempts );
+		$current  = $this->keys( $event_id, $this->window );
+		$previous = $this->keys( $event_id, $this->window - 1 );
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name IN (%s, %s, %s, %s)",
+				$current['client'],
+				$current['event'],
+				$previous['client'],
+				$previous['event']
+			),
+			OBJECT_K
+		);
+
+		$count = static function ( string $key ) use ( $rows ): int {
+			return isset( $rows[ $key ] ) ? (int) $rows[ $key ]->option_value : 0;
+		};
+
+		return array(
+			$count( $current['client'] ) + $count( $previous['client'] ),
+			$count( $current['event'] ) + $count( $previous['event'] ),
+		);
+	}
+
+	private function keys( int $event_id, int $window ): array {
+		$base = self::PREFIX . $window . '_';
+
+		return array(
+			'client' => $base . md5( $this->get_client_ip() . '|' . $event_id ),
+			'event'  => $base . 'event_' . $event_id,
+		);
+	}
+
+	// Window numbers have a fixed width, so older windows sort lower as strings.
+	private function delete_old_windows(): void {
+		global $wpdb;
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name < %s",
+				$wpdb->esc_like( self::PREFIX ) . '%',
+				self::PREFIX . ( $this->window - 1 ) . '_'
+			)
+		);
 	}
 
 	/**
-	 * Build the transient key from IP + event ID.
-	 *
-	 * @param int $event_id The event post ID.
-	 * @return string Transient key.
-	 */
-	private function get_transient_key( int $event_id ): string {
-		$ip = $this->get_client_ip();
-		return 'soli_scanner_pin_attempts_' . md5( $ip . '_' . $event_id );
-	}
-
-	/**
-	 * Get the client's IP address.
-	 *
-	 * @return string IP address.
+	 * REMOTE_ADDR, unless it is a proxy listed through the
+	 * soli_ticket_scanner_trusted_proxies filter. Only then is X-Forwarded-For
+	 * read, from the right, skipping other trusted proxies.
 	 */
 	private function get_client_ip(): string {
-		if ( ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
-			$ips = explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) );
-			return trim( $ips[0] );
+		$remote = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0' ) );
+
+		$trusted = (array) apply_filters( 'soli_ticket_scanner_trusted_proxies', array() );
+
+		if ( ! in_array( $remote, $trusted, true ) || empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+			return $remote;
 		}
 
-		if ( ! empty( $_SERVER['HTTP_X_REAL_IP'] ) ) {
-			return sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_REAL_IP'] ) );
+		$forwarded = array_map( 'trim', explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) ) );
+
+		foreach ( array_reverse( $forwarded ) as $ip ) {
+			if ( filter_var( $ip, FILTER_VALIDATE_IP ) && ! in_array( $ip, $trusted, true ) ) {
+				return $ip;
+			}
 		}
 
-		return sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0' ) );
+		return $remote;
 	}
 }

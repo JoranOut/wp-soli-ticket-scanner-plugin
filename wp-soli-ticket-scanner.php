@@ -6,7 +6,7 @@ namespace Soli\TicketScanner;
   Plugin Name: Soli Ticket Scanner
   Version: 0.1.0
   Author: Joran Out
-  Description: Public-facing QR ticket scanner for Eventin Pro events with optional PIN protection
+  Description: Public-facing QR ticket scanner for Eventin Pro events with PIN protection
   Requires PHP: 8.2
   Text Domain: soli-ticket-scanner
   Domain Path: /languages
@@ -23,6 +23,7 @@ define( 'SOLI_TICKET_SCANNER__PLUGIN_DIR_URL', plugin_dir_url( __FILE__ ) );
 define( 'SOLI_TICKET_SCANNER__PLUGIN_VERSION', '0.1.0' );
 
 // Load classes
+require_once SOLI_TICKET_SCANNER__PLUGIN_DIR_PATH . 'includes/class-access.php';
 require_once SOLI_TICKET_SCANNER__PLUGIN_DIR_PATH . 'includes/class-rewrite.php';
 require_once SOLI_TICKET_SCANNER__PLUGIN_DIR_PATH . 'includes/class-rest-api.php';
 require_once SOLI_TICKET_SCANNER__PLUGIN_DIR_PATH . 'includes/class-validator.php';

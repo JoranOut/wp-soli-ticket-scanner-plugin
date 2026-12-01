@@ -5,7 +5,8 @@
  * Renders a full-screen, mobile-first QR ticket scanner.
  * This is NOT loaded through the WordPress theme — it's a standalone HTML page.
  *
- * @var array $scanner_data Contains event_id, event_title, event_slug, pin_required, api_base, api_nonce.
+ * @var array $scanner_data    Contains event_id, event_title, event_slug, api_base, worker_url, i18n.
+ * @var bool  $scanner_enabled False when the event has no PIN; only a notice is rendered then.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -19,11 +20,22 @@ $version    = SOLI_TICKET_SCANNER__PLUGIN_VERSION;
 <html <?php language_attributes(); ?>>
 <head>
 	<meta charset="<?php bloginfo( 'charset' ); ?>">
+	<meta name="robots" content="noindex, nofollow">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 	<title><?php echo esc_html( $scanner_data['event_title'] ); ?> — <?php esc_html_e( 'Ticket Scanner', 'soli-ticket-scanner' ); ?></title>
 	<link rel="stylesheet" href="<?php echo esc_url( $plugin_url . 'assets/css/scanner.css?v=' . $version ); ?>">
 </head>
 <body>
+<?php if ( ! $scanner_enabled ) : ?>
+	<div id="scanner-disabled" class="tw:flex tw:flex-col tw:items-center tw:justify-center tw:min-h-screen tw:p-6 tw:bg-base-200">
+		<div class="tw:card tw:bg-base-100 tw:shadow-xl tw:w-full tw:max-w-sm">
+			<div class="tw:card-body tw:items-center tw:text-center">
+				<h2 class="tw:card-title tw:text-xl tw:mb-2"><?php echo esc_html( $scanner_data['event_title'] ); ?></h2>
+				<p class="tw:text-base-content/70"><?php esc_html_e( 'The scanner is not enabled for this event.', 'soli-ticket-scanner' ); ?></p>
+			</div>
+		</div>
+	</div>
+<?php else : ?>
 	<div id="scanner-app">
 		<!-- PIN Screen -->
 		<div id="pin-screen" class="tw:hidden">
@@ -31,14 +43,9 @@ $version    = SOLI_TICKET_SCANNER__PLUGIN_VERSION;
 				<div class="tw:card tw:bg-base-100 tw:shadow-xl tw:w-full tw:max-w-sm">
 					<div class="tw:card-body tw:items-center tw:text-center">
 						<h2 class="tw:card-title tw:text-xl tw:mb-2"><?php echo esc_html( $scanner_data['event_title'] ); ?></h2>
-						<p class="tw:text-base-content/70 tw:mb-4"><?php esc_html_e( 'Enter the 4-digit PIN to access the scanner.', 'soli-ticket-scanner' ); ?></p>
+						<p class="tw:text-base-content/70 tw:mb-4"><?php esc_html_e( 'Enter the PIN to access the scanner.', 'soli-ticket-scanner' ); ?></p>
 
-						<div class="tw:flex tw:gap-2 tw:mb-4" id="pin-inputs">
-							<input type="tel" maxlength="1" pattern="[0-9]" inputmode="numeric" class="tw:input tw:w-14 tw:h-14 tw:text-center tw:text-2xl" data-pin-index="0" autocomplete="off">
-							<input type="tel" maxlength="1" pattern="[0-9]" inputmode="numeric" class="tw:input tw:w-14 tw:h-14 tw:text-center tw:text-2xl" data-pin-index="1" autocomplete="off">
-							<input type="tel" maxlength="1" pattern="[0-9]" inputmode="numeric" class="tw:input tw:w-14 tw:h-14 tw:text-center tw:text-2xl" data-pin-index="2" autocomplete="off">
-							<input type="tel" maxlength="1" pattern="[0-9]" inputmode="numeric" class="tw:input tw:w-14 tw:h-14 tw:text-center tw:text-2xl" data-pin-index="3" autocomplete="off">
-						</div>
+						<input type="password" id="pin-input" maxlength="8" pattern="[0-9]*" inputmode="numeric" autocomplete="off" aria-label="<?php esc_attr_e( 'PIN', 'soli-ticket-scanner' ); ?>" class="tw:input tw:w-full tw:h-14 tw:text-center tw:text-2xl tw:mb-4">
 
 						<div id="pin-error" class="tw:text-error tw:text-sm tw:mb-2 tw:hidden"></div>
 
@@ -112,5 +119,6 @@ $version    = SOLI_TICKET_SCANNER__PLUGIN_VERSION;
 	</script>
 	<script src="<?php echo esc_url( $plugin_url . 'assets/js/qr-scanner.min.js?v=' . $version ); ?>"></script>
 	<script src="<?php echo esc_url( $plugin_url . 'assets/js/scanner.js?v=' . $version ); ?>"></script>
+<?php endif; ?>
 </body>
 </html>

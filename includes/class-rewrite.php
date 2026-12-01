@@ -34,10 +34,9 @@ class Rewrite {
 			return;
 		}
 
-		// Look up the Eventin event by slug
 		$event = get_page_by_path( $event_slug, OBJECT, 'etn' );
 
-		if ( ! $event ) {
+		if ( ! $event || 'publish' !== $event->post_status ) {
 			global $wp_query;
 			$wp_query->set_404();
 			status_header( 404 );
@@ -46,22 +45,27 @@ class Rewrite {
 			exit;
 		}
 
-		// Get scanner config for this event
-		$pin = get_post_meta( $event->ID, '_soli_scanner_pin', true );
+		$scanner_enabled = '' !== Access::get_pin( $event->ID );
 
-		// Pass data to template
 		$scanner_data = array(
-			'event_id'     => $event->ID,
-			'event_title'  => $event->post_title,
-			'event_slug'   => $event_slug,
-			'pin_required' => ! empty( $pin ),
-			'api_base'     => rest_url( 'soli_ticket_scanner/v1' ),
-			'api_nonce'    => wp_create_nonce( 'wp_rest' ),
-			'worker_url'   => SOLI_TICKET_SCANNER__PLUGIN_DIR_URL . 'assets/js/qr-scanner-worker.min.js',
-			'i18n'         => array(
-				'checkin' => __( 'Check in', 'soli-ticket-scanner' ),
+			'event_id'    => $event->ID,
+			'event_title' => $event->post_title,
+			'event_slug'  => $event_slug,
+			'api_base'    => rest_url( 'soli_ticket_scanner/v1' ),
+			'worker_url'  => SOLI_TICKET_SCANNER__PLUGIN_DIR_URL . 'assets/js/qr-scanner-worker.min.js',
+			'i18n'        => array(
+				'checkin'          => __( 'Check in', 'soli-ticket-scanner' ),
+				'connection_error' => __( 'Connection error. Please try again.', 'soli-ticket-scanner' ),
+				'session_expired'  => __( 'Session expired. Enter the PIN again.', 'soli-ticket-scanner' ),
 			),
 		);
+
+		nocache_headers();
+		header( 'X-Robots-Tag: noindex, nofollow' );
+
+		if ( ! $scanner_enabled ) {
+			status_header( 403 );
+		}
 
 		include SOLI_TICKET_SCANNER__PLUGIN_DIR_PATH . 'templates/scanner-page.php';
 		exit;
