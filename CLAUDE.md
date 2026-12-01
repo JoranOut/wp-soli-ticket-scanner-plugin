@@ -79,7 +79,10 @@ wp-soli-ticket-scanner-plugin/
 └── e2e/                            # Playwright tests
     ├── security.spec.js            # One test per hardening point
     ├── scanner-page.spec.js
-    └── admin-meta-box.spec.js
+    ├── admin-meta-box.spec.js
+    ├── updater-hardening.spec.js   # What the GitHub updater refuses to install or render
+    ├── mu-plugins/                 # Eventin stubs, mapped into both environments
+    └── fixtures/mu-plugins/        # Tests env only: GitHub mock, updater probe, stub loader
 ```
 
 ## REST API Endpoints
