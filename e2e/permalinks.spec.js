@@ -41,7 +41,7 @@ test.describe( 'the tests instance serves rewrite-based routes', () => {
 	test( 'the scanner route resolves to the plugin template', async ( {
 		page,
 	} ) => {
-		const response = await page.goto( '/scanner/test-concert/' );
+		const response = await page.goto( '/scanner/test-gala/' );
 
 		expect(
 			response.status(),
@@ -57,7 +57,7 @@ test.describe( 'the tests instance serves rewrite-based routes', () => {
 		// toHaveTitle, not toHaveText on locator('title'): `<title>` is not a
 		// rendered element, so toHaveText normalises it to the empty string and
 		// the assertion would never match.
-		await expect( page ).toHaveTitle( /Test Concert/ );
+		await expect( page ).toHaveTitle( /Test Gala/ );
 	} );
 
 	test( 'an unknown scanner slug 404s from WordPress, not Apache', async ( {

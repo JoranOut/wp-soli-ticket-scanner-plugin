@@ -11,40 +11,12 @@ class Validator {
 	/**
 	 * Look up a ticket without checking in. Read-only.
 	 *
-	 * @param int    $attendee_id The attendee post ID.
-	 * @param string $ticket_id   The ticket identifier string.
-	 * @param int    $event_id    The event post ID.
 	 * @return array Normalized result with 'status', 'message', and 'attendee' keys.
 	 */
 	public function lookup_ticket( int $attendee_id, string $ticket_id, int $event_id ): array {
-		// Verify the attendee post exists and is the correct type
-		$attendee_post = get_post( $attendee_id );
-		if ( ! $attendee_post || 'etn-attendee' !== $attendee_post->post_type ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'Attendee not found.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
-		}
-
-		// Verify the attendee belongs to this event
-		$attendee_event_id = get_post_meta( $attendee_id, 'etn_event_id', true );
-		if ( (int) $attendee_event_id !== $event_id ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'This ticket does not belong to this event.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
-		}
-
-		// Verify ticket ID matches
-		$unique_id = get_post_meta( $attendee_id, 'etn_unique_ticket_id', true );
-		if ( $unique_id !== $ticket_id ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'Invalid ticket ID.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
+		$error = $this->find_ticket_error( $attendee_id, $ticket_id, $event_id );
+		if ( $error ) {
+			return $error;
 		}
 
 		$attendee_info = $this->get_attendee_info( $attendee_id );
@@ -79,49 +51,22 @@ class Validator {
 	/**
 	 * Check in a ticket by delegating to Eventin Pro's check_ticket_id().
 	 *
-	 * @param int    $attendee_id The attendee post ID.
-	 * @param string $ticket_id   The ticket identifier string.
-	 * @param int    $event_id    The event post ID.
 	 * @return array Normalized result with 'status', 'message', and 'attendee' keys.
 	 */
 	public function checkin_ticket( int $attendee_id, string $ticket_id, int $event_id ): array {
-		// Check that Eventin Pro is available
+		$error = $this->find_ticket_error( $attendee_id, $ticket_id, $event_id );
+		if ( $error ) {
+			return $error;
+		}
+
 		if ( ! class_exists( '\Etn_Pro\Core\Attendee\Hooks' ) ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'Eventin Pro is not active. Ticket validation unavailable.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
-		}
-
-		// Verify the attendee post exists and is the correct type
-		$attendee_post = get_post( $attendee_id );
-		if ( ! $attendee_post || 'etn-attendee' !== $attendee_post->post_type ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'Attendee not found.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
-		}
-
-		// Verify the attendee belongs to this event
-		$attendee_event_id = get_post_meta( $attendee_id, 'etn_event_id', true );
-		if ( (int) $attendee_event_id !== $event_id ) {
-			return array(
-				'status'   => 'error',
-				'message'  => __( 'This ticket does not belong to this event.', 'soli-ticket-scanner' ),
-				'attendee' => null,
-			);
+			return $this->error( __( 'Eventin Pro is not active. Ticket validation unavailable.', 'soli-ticket-scanner' ) );
 		}
 
 		// Call Eventin Pro's core validation (no auth checks in this method)
 		$etn_hooks = \Etn_Pro\Core\Attendee\Hooks::instance();
 		$result    = $etn_hooks->check_ticket_id( $attendee_id, $ticket_id, $event_id );
 
-		// Fetch attendee display info
-		$attendee_info = $this->get_attendee_info( $attendee_id );
-
-		// Normalize Eventin's response format
 		// update_status: 0/false = invalid, 1 = warning (expired/used/payment failed), 2 = success
 		$update_status = $result['update_status'] ?? false;
 
@@ -129,7 +74,7 @@ class Validator {
 			return array(
 				'status'   => 'success',
 				'message'  => __( 'Ticket is valid', 'soli-ticket-scanner' ),
-				'attendee' => $attendee_info,
+				'attendee' => $this->get_attendee_info( $attendee_id ),
 			);
 		}
 
@@ -137,14 +82,41 @@ class Validator {
 			return array(
 				'status'   => 'warning',
 				'message'  => $result['msg'] ?? __( 'Ticket has a warning.', 'soli-ticket-scanner' ),
-				'attendee' => $attendee_info,
+				'attendee' => $this->get_attendee_info( $attendee_id ),
 			);
 		}
 
+		return $this->error( $result['msg'] ?? __( 'Invalid ticket.', 'soli-ticket-scanner' ) );
+	}
+
+	/**
+	 * Null when the attendee exists, belongs to the event and the scanned
+	 * ticket id is theirs. Nothing about an attendee is returned before that.
+	 */
+	private function find_ticket_error( int $attendee_id, string $ticket_id, int $event_id ): ?array {
+		$attendee_post = get_post( $attendee_id );
+		if ( ! $attendee_post || 'etn-attendee' !== $attendee_post->post_type ) {
+			return $this->error( __( 'Attendee not found.', 'soli-ticket-scanner' ) );
+		}
+
+		$attendee_event_id = get_post_meta( $attendee_id, 'etn_event_id', true );
+		if ( (int) $attendee_event_id !== $event_id ) {
+			return $this->error( __( 'This ticket does not belong to this event.', 'soli-ticket-scanner' ) );
+		}
+
+		$unique_id = get_post_meta( $attendee_id, 'etn_unique_ticket_id', true );
+		if ( ! is_string( $unique_id ) || '' === $unique_id || ! hash_equals( $unique_id, $ticket_id ) ) {
+			return $this->error( __( 'Invalid ticket ID.', 'soli-ticket-scanner' ) );
+		}
+
+		return null;
+	}
+
+	private function error( string $message ): array {
 		return array(
 			'status'   => 'error',
-			'message'  => $result['msg'] ?? __( 'Invalid ticket.', 'soli-ticket-scanner' ),
-			'attendee' => $attendee_info,
+			'message'  => $message,
+			'attendee' => null,
 		);
 	}
 
@@ -157,7 +129,6 @@ class Validator {
 	private function get_attendee_info( int $attendee_id ): array {
 		$first_name  = get_post_meta( $attendee_id, 'etn_name', true );
 		$last_name   = get_post_meta( $attendee_id, 'etn_last_name', true );
-		$email       = get_post_meta( $attendee_id, 'etn_email', true );
 		$ticket_type = get_post_meta( $attendee_id, 'ticket_name', true );
 
 		$name = trim( $first_name . ' ' . $last_name );
@@ -167,7 +138,6 @@ class Validator {
 
 		return array(
 			'name'        => $name,
-			'email'       => $email,
 			'ticket_type' => $ticket_type,
 		);
 	}

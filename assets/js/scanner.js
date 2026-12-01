@@ -10,7 +10,7 @@
 	const loadingScreen = document.getElementById('loading-screen');
 
 	// PIN elements
-	const pinInputs = document.querySelectorAll('#pin-inputs input');
+	const pinInput = document.getElementById('pin-input');
 	const pinSubmit = document.getElementById('pin-submit');
 	const pinError = document.getElementById('pin-error');
 
@@ -34,7 +34,14 @@
 	let isProcessing = false;
 	let autoResumeTimer = null;
 	let currentTicketData = null;
-	let storedPin = sessionStorage.getItem('soli_scanner_pin_' + config.event_id) || '';
+	let pinScreenReady = false;
+
+	const TOKEN_KEY = 'soli_scanner_token_' + config.event_id;
+	let sessionToken = sessionStorage.getItem(TOKEN_KEY) || '';
+	// Older versions kept the PIN itself here.
+	sessionStorage.removeItem('soli_scanner_pin_' + config.event_id);
+
+	const connectionError = config.i18n?.connection_error || 'Connection error. Please try again.';
 
 	// Set QR scanner worker path for UMD build
 	if (typeof QrScanner !== 'undefined' && config.worker_url) {
@@ -53,59 +60,46 @@
 
 	// ─── PIN handling ───
 
-	function initPinScreen() {
+	function initPinScreen(message) {
 		showScreen(pinScreen);
 
-		pinInputs.forEach((input, index) => {
-			input.addEventListener('input', function () {
-				this.value = this.value.replace(/[^0-9]/g, '');
-				if (this.value && index < pinInputs.length - 1) {
-					pinInputs[index + 1].focus();
-				}
-				updatePinSubmitState();
-			});
+		pinInput.value = '';
+		pinError.textContent = message || '';
+		pinError.classList.toggle('tw:hidden', !message);
+		updatePinSubmitState();
+		pinInput.focus();
 
-			input.addEventListener('keydown', function (e) {
-				if (e.key === 'Backspace' && !this.value && index > 0) {
-					pinInputs[index - 1].focus();
-				}
-				if (e.key === 'Enter') {
-					e.preventDefault();
-					if (!pinSubmit.disabled) {
-						verifyPin();
-					}
-				}
-			});
+		if (pinScreenReady) return;
+		pinScreenReady = true;
 
-			// Handle paste
-			input.addEventListener('paste', function (e) {
+		pinInput.addEventListener('input', function () {
+			this.value = this.value.replace(/[^0-9]/g, '');
+			updatePinSubmitState();
+		});
+
+		pinInput.addEventListener('keydown', function (e) {
+			if (e.key === 'Enter') {
 				e.preventDefault();
-				const paste = (e.clipboardData || window.clipboardData).getData('text').replace(/[^0-9]/g, '');
-				for (let i = 0; i < Math.min(paste.length, pinInputs.length - index); i++) {
-					pinInputs[index + i].value = paste[i];
+				if (!pinSubmit.disabled) {
+					verifyPin();
 				}
-				const lastFilled = Math.min(index + paste.length, pinInputs.length) - 1;
-				pinInputs[lastFilled].focus();
-				updatePinSubmitState();
-			});
+			}
 		});
 
 		pinSubmit.addEventListener('click', verifyPin);
-		pinInputs[0].focus();
+	}
+
+	function isCompletePin(pin) {
+		return /^[0-9]{4,8}$/.test(pin);
 	}
 
 	function updatePinSubmitState() {
-		const pin = getPin();
-		pinSubmit.disabled = pin.length !== 4;
-	}
-
-	function getPin() {
-		return Array.from(pinInputs).map(i => i.value).join('');
+		pinSubmit.disabled = !isCompletePin(pinInput.value);
 	}
 
 	async function verifyPin() {
-		const pin = getPin();
-		if (pin.length !== 4) return;
+		const pin = pinInput.value;
+		if (!isCompletePin(pin)) return;
 
 		pinSubmit.disabled = true;
 		pinSubmit.classList.add('tw:loading');
@@ -123,26 +117,46 @@
 
 			const data = await response.json();
 
-			if (data.valid) {
-				storedPin = pin;
-				sessionStorage.setItem('soli_scanner_pin_' + config.event_id, pin);
+			if (data.valid && data.token) {
+				sessionToken = data.token;
+				sessionStorage.setItem(TOKEN_KEY, sessionToken);
+				pinInput.value = '';
 				initScannerScreen();
 			} else {
 				pinError.textContent = data.message;
 				pinError.classList.remove('tw:hidden');
 
-				// Clear inputs
-				pinInputs.forEach(i => (i.value = ''));
-				pinInputs[0].focus();
+				pinInput.value = '';
+				pinInput.focus();
 			}
 		} catch (err) {
-			pinError.textContent = 'Connection error. Please try again.';
+			pinError.textContent = connectionError;
 			pinError.classList.remove('tw:hidden');
 		} finally {
-			pinSubmit.disabled = false;
 			pinSubmit.classList.remove('tw:loading');
 			updatePinSubmitState();
 		}
+	}
+
+	// The server answers 401 once the token has expired or the PIN was changed.
+	function endSession() {
+		sessionToken = '';
+		sessionStorage.removeItem(TOKEN_KEY);
+
+		if (autoResumeTimer) {
+			clearTimeout(autoResumeTimer);
+			autoResumeTimer = null;
+		}
+		if (qrScanner) {
+			qrScanner.destroy();
+			qrScanner = null;
+		}
+
+		resultDisplay.classList.add('tw:hidden');
+		isProcessing = false;
+		currentTicketData = null;
+
+		initPinScreen(config.i18n?.session_expired || 'Session expired. Enter the PIN again.');
 	}
 
 	// ─── Scanner ───
@@ -223,17 +237,22 @@
 				body: JSON.stringify({
 					event_id: config.event_id,
 					attendee_id: parseInt(parsed.attendee_id, 10),
-					ticket_id: parsed.ticket_id,
-					pin: storedPin || undefined,
+					ticket_id: String(parsed.ticket_id),
+					token: sessionToken,
 				}),
 			});
+
+			if (response.status === 401) {
+				endSession();
+				return;
+			}
 
 			const result = await response.json();
 			showLookupResult(result);
 		} catch (err) {
 			showResult({
 				status: 'error',
-				message: 'Connection error. Please try again.',
+				message: connectionError,
 				attendee: null,
 			});
 		}
@@ -351,17 +370,22 @@
 				body: JSON.stringify({
 					event_id: config.event_id,
 					attendee_id: parseInt(currentTicketData.attendee_id, 10),
-					ticket_id: currentTicketData.ticket_id,
-					pin: storedPin || undefined,
+					ticket_id: String(currentTicketData.ticket_id),
+					token: sessionToken,
 				}),
 			});
+
+			if (response.status === 401) {
+				endSession();
+				return;
+			}
 
 			const result = await response.json();
 			showResult(result);
 		} catch (err) {
 			showResult({
 				status: 'error',
-				message: 'Connection error. Please try again.',
+				message: connectionError,
 				attendee: null,
 			});
 		} finally {
@@ -389,34 +413,11 @@
 	resultDismiss.addEventListener('click', dismissResult);
 	resultCheckin.addEventListener('click', doCheckin);
 
-	// Start the app
-	if (config.pin_required && !storedPin) {
-		initPinScreen();
-	} else if (config.pin_required && storedPin) {
-		// Verify stored PIN is still valid
-		fetch(config.api_base + '/verify-pin', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				event_id: config.event_id,
-				pin: storedPin,
-			}),
-		})
-			.then(r => r.json())
-			.then(data => {
-				if (data.valid) {
-					initScannerScreen();
-				} else {
-					storedPin = '';
-					sessionStorage.removeItem('soli_scanner_pin_' + config.event_id);
-					initPinScreen();
-				}
-			})
-			.catch(() => {
-				// On network error, try with stored PIN anyway
-				initScannerScreen();
-			});
-	} else {
+	// A stored token is not checked up front: the first scan with a stale one
+	// gets a 401 and brings the PIN screen back.
+	if (sessionToken) {
 		initScannerScreen();
+	} else {
+		initPinScreen();
 	}
 })();

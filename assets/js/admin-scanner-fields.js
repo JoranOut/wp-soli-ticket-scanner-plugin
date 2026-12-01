@@ -25,57 +25,44 @@
 	}
 
 	/**
-	 * Get event slug for scanner URL.
+	 * Fetch the PIN and scanner URL of an event.
 	 */
-	async function getEventSlug(eventId) {
+	async function getScannerSettings(eventId) {
 		try {
-			const response = await fetch(config.restUrl + eventId, {
+			const response = await fetch(config.restUrl + eventId + '/pin', {
 				headers: { 'X-WP-Nonce': config.nonce },
 			});
-			const data = await response.json();
-			return data.slug || '';
+			if (!response.ok) return null;
+			return await response.json();
 		} catch (e) {
-			return '';
+			return null;
 		}
 	}
 
-	/**
-	 * Fetch current PIN value for an event.
-	 */
-	async function getPinValue(eventId) {
-		try {
-			const response = await fetch(config.restUrl + eventId, {
-				headers: { 'X-WP-Nonce': config.nonce },
-			});
-			const data = await response.json();
-			return data.meta?._soli_scanner_pin || '';
-		} catch (e) {
-			return '';
-		}
+	function isValidPin(pin) {
+		return /^[0-9]{4,8}$/.test(pin);
 	}
 
 	/**
-	 * Save PIN value for an event (debounced).
+	 * Save PIN value for an event (debounced). An empty PIN disables the scanner.
 	 */
 	function savePinValue(eventId, pin) {
 		if (saveTimeout) clearTimeout(saveTimeout);
 
 		saveTimeout = setTimeout(async () => {
 			try {
-				await fetch(config.restUrl + eventId, {
+				const response = await fetch(config.restUrl + eventId + '/pin', {
 					method: 'POST',
 					headers: {
 						'Content-Type': 'application/json',
 						'X-WP-Nonce': config.nonce,
 					},
-					body: JSON.stringify({
-						meta: { _soli_scanner_pin: pin },
-					}),
+					body: JSON.stringify({ pin: pin }),
 				});
 
-				showSaveStatus('Saved');
+				showSaveStatus(response.ok ? 'Saved' : 'Error saving', response.ok);
 			} catch (e) {
-				showSaveStatus('Error saving');
+				showSaveStatus('Error saving', false);
 			}
 		}, 500);
 	}
@@ -83,10 +70,11 @@
 	/**
 	 * Show a brief save status message.
 	 */
-	function showSaveStatus(message) {
+	function showSaveStatus(message, ok) {
 		const status = document.getElementById('soli-scanner-save-status');
 		if (!status) return;
 		status.textContent = message;
+		status.style.color = ok ? '#059669' : '#dc2626';
 		status.style.opacity = '1';
 		setTimeout(() => {
 			status.style.opacity = '0';
@@ -94,59 +82,70 @@
 	}
 
 	/**
-	 * Generate a random 4-digit PIN.
+	 * Generate a random 6-digit PIN.
 	 */
 	function generatePin() {
-		return String(Math.floor(1000 + Math.random() * 9000));
+		const range = 1000000;
+		// Values above the largest multiple of the range would skew the result.
+		const limit = Math.floor(0x100000000 / range) * range;
+		const buffer = new Uint32Array(1);
+		do {
+			window.crypto.getRandomValues(buffer);
+		} while (buffer[0] >= limit);
+
+		return String(buffer[0] % range).padStart(6, '0');
 	}
 
+	function el(tag, cssText, props) {
+		const node = document.createElement(tag);
+		if (cssText) node.style.cssText = cssText;
+		Object.assign(node, props || {});
+		return node;
+	}
+
+	const LABEL_STYLE = 'display: block; margin-bottom: 4px; font-size: 13px; font-weight: 500; color: #374151;';
+	const BUTTON_STYLE = 'padding: 8px 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; font-size: 13px; white-space: nowrap;';
+
 	/**
-	 * Create the scanner settings section HTML.
+	 * Create the scanner settings section. Values from the server are only ever
+	 * assigned to .value or .textContent, never parsed as HTML.
 	 */
 	function createScannerSection(scannerUrl, pinValue) {
 		const pinEnabled = pinValue.length > 0;
 
-		const section = document.createElement('div');
-		section.id = SECTION_ID;
-		section.style.cssText = 'margin-top: 24px; padding: 20px; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px;';
+		const section = el('div', 'margin-top: 24px; padding: 20px; background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px;', { id: SECTION_ID });
 
-		section.innerHTML = `
-			<h3 style="margin: 0 0 16px; font-size: 14px; font-weight: 600; text-transform: uppercase; color: #6b7280; letter-spacing: 0.05em;">
-				Ticket Scanner
-			</h3>
+		section.appendChild(el('h3', 'margin: 0 0 16px; font-size: 14px; font-weight: 600; text-transform: uppercase; color: #6b7280; letter-spacing: 0.05em;', { textContent: 'Ticket Scanner' }));
 
-			<div style="margin-bottom: 16px;">
-				<label style="display: block; margin-bottom: 4px; font-size: 13px; font-weight: 500; color: #374151;">Scanner URL</label>
-				<div style="display: flex; gap: 8px;">
-					<input type="text" id="soli-scanner-url" value="${scannerUrl}" readonly
-						style="flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; font-size: 13px; color: #6b7280; cursor: default;">
-					<button type="button" id="soli-scanner-copy-url" style="padding: 8px 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; font-size: 13px; white-space: nowrap;">
-						Copy
-					</button>
-				</div>
-			</div>
+		const urlBlock = el('div', 'margin-bottom: 16px;');
+		urlBlock.appendChild(el('label', LABEL_STYLE, { textContent: 'Scanner URL', htmlFor: 'soli-scanner-url' }));
+		const urlRow = el('div', 'display: flex; gap: 8px;');
+		urlRow.appendChild(el('input', 'flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; font-size: 13px; color: #6b7280; cursor: default;', {
+			type: 'text', id: 'soli-scanner-url', value: scannerUrl, readOnly: true,
+		}));
+		urlRow.appendChild(el('button', BUTTON_STYLE, { type: 'button', id: 'soli-scanner-copy-url', textContent: 'Copy' }));
+		urlBlock.appendChild(urlRow);
+		section.appendChild(urlBlock);
 
-			<div style="margin-bottom: 12px;">
-				<label style="display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #374151; cursor: pointer;">
-					<input type="checkbox" id="soli-scanner-pin-toggle" ${pinEnabled ? 'checked' : ''}
-						style="width: 16px; height: 16px;">
-					PIN protection
-				</label>
-			</div>
+		const toggleBlock = el('div', 'margin-bottom: 12px;');
+		const toggleLabel = el('label', 'display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #374151; cursor: pointer;');
+		toggleLabel.appendChild(el('input', 'width: 16px; height: 16px;', { type: 'checkbox', id: 'soli-scanner-pin-toggle', checked: pinEnabled }));
+		toggleLabel.appendChild(document.createTextNode('Enable scanner (PIN required)'));
+		toggleBlock.appendChild(toggleLabel);
+		section.appendChild(toggleBlock);
 
-			<div id="soli-scanner-pin-fields" style="display: ${pinEnabled ? 'block' : 'none'}; margin-bottom: 8px;">
-				<label style="display: block; margin-bottom: 4px; font-size: 13px; font-weight: 500; color: #374151;">PIN code</label>
-				<div style="display: flex; gap: 8px;">
-					<input type="text" id="soli-scanner-pin-input" value="${pinValue}" maxlength="4" pattern="[0-9]{4}" inputmode="numeric"
-						style="width: 100px; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 16px; letter-spacing: 0.3em; text-align: center;">
-					<button type="button" id="soli-scanner-generate-pin" style="padding: 8px 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; font-size: 13px; white-space: nowrap;">
-						Generate
-					</button>
-				</div>
-			</div>
+		const pinFields = el('div', 'margin-bottom: 8px;', { id: 'soli-scanner-pin-fields' });
+		pinFields.style.display = pinEnabled ? 'block' : 'none';
+		pinFields.appendChild(el('label', LABEL_STYLE, { textContent: 'PIN code (4 to 8 digits)', htmlFor: 'soli-scanner-pin-input' }));
+		const pinRow = el('div', 'display: flex; gap: 8px;');
+		pinRow.appendChild(el('input', 'width: 140px; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 16px; letter-spacing: 0.3em; text-align: center;', {
+			type: 'text', id: 'soli-scanner-pin-input', value: pinValue, maxLength: 8, pattern: '[0-9]{4,8}', inputMode: 'numeric', autocomplete: 'off',
+		}));
+		pinRow.appendChild(el('button', BUTTON_STYLE, { type: 'button', id: 'soli-scanner-generate-pin', textContent: 'Generate' }));
+		pinFields.appendChild(pinRow);
+		section.appendChild(pinFields);
 
-			<span id="soli-scanner-save-status" style="font-size: 12px; color: #059669; opacity: 0; transition: opacity 0.3s;"></span>
-		`;
+		section.appendChild(el('span', 'font-size: 12px; color: #059669; opacity: 0; transition: opacity 0.3s;', { id: 'soli-scanner-save-status' }));
 
 		return section;
 	}
@@ -184,7 +183,7 @@
 
 		pinInput.addEventListener('input', () => {
 			pinInput.value = pinInput.value.replace(/[^0-9]/g, '');
-			if (pinInput.value.length === 4) {
+			if (isValidPin(pinInput.value)) {
 				savePinValue(eventId, pinInput.value);
 			}
 		});
@@ -217,13 +216,13 @@
 		const advancedContainer = findAdvancedTabContainer();
 		if (!advancedContainer) return;
 
-		const [slug, pinValue] = await Promise.all([
-			getEventSlug(eventId),
-			getPinValue(eventId),
-		]);
+		const settings = await getScannerSettings(eventId);
+		if (!settings) return;
 
-		const scannerUrl = config.homeUrl + '/scanner/' + slug + '/';
-		const section = createScannerSection(scannerUrl, pinValue);
+		// Another injection may have finished while this one was waiting.
+		if (document.getElementById(SECTION_ID)) return;
+
+		const section = createScannerSection(String(settings.scanner_url || ''), String(settings.pin || ''));
 
 		advancedContainer.appendChild(section);
 		attachListeners(eventId);

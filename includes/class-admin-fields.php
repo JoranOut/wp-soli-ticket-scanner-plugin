@@ -14,18 +14,20 @@ class Admin_Fields {
 	}
 
 	/**
-	 * Register _soli_scanner_pin as post meta with REST API support.
+	 * Register the PIN meta. It stays out of core REST, which applies no
+	 * permission check when reading meta; the editor uses /events/{id}/pin.
 	 */
 	public function register_meta(): void {
 		register_post_meta(
 			'etn',
-			'_soli_scanner_pin',
+			Access::PIN_META,
 			array(
-				'show_in_rest'  => true,
-				'single'        => true,
-				'type'          => 'string',
-				'auth_callback' => function () {
-					return current_user_can( 'edit_posts' );
+				'show_in_rest'      => false,
+				'single'            => true,
+				'type'              => 'string',
+				'sanitize_callback' => array( Access::class, 'sanitize_pin' ),
+				'auth_callback'     => static function ( $allowed, $meta_key, $post_id ) {
+					return current_user_can( 'edit_post', $post_id );
 				},
 			)
 		);
@@ -52,9 +54,8 @@ class Admin_Fields {
 			'soli-admin-scanner-fields',
 			'soliScannerAdmin',
 			array(
-				'restUrl'  => rest_url( 'wp/v2/etn/' ),
-				'nonce'    => wp_create_nonce( 'wp_rest' ),
-				'homeUrl'  => home_url(),
+				'restUrl' => rest_url( 'soli_ticket_scanner/v1/events/' ),
+				'nonce'   => wp_create_nonce( 'wp_rest' ),
 			)
 		);
 	}

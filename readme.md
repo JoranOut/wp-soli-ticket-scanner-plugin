@@ -15,15 +15,15 @@
 ~Current Version:0.1.0~
 -->
 
-Public-facing QR ticket scanner for Eventin Pro events with optional PIN protection. No login required - designed for volunteers at the door.
+Public-facing QR ticket scanner for Eventin Pro events, protected by a PIN per event. No login required - designed for volunteers at the door.
 
 ## Features
 
 - Public scanner page at `/scanner/{event-slug}/`
-- Optional 4-digit PIN protection per event
+- PIN per event (4 to 8 digits, 6 generated); an event without a PIN has no scanner
 - QR code scanning via device camera
 - Color-coded validation feedback (success/warning/error)
-- Rate-limited PIN verification (brute-force protection)
+- Failed PIN and token checks are rate-limited per client and per event
 - Admin fields injected into Eventin Pro event editor
 - Delegates to Eventin Pro's ticket validation logic
 
