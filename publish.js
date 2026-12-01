@@ -2,68 +2,78 @@ const fs = require('fs');
 const path = require('path');
 const { ZipArchive } = require('archiver');
 
-// Step 1: Delete any existing .zip files in the main directory
-const files = fs.readdirSync(__dirname);
-files.forEach(file => {
-    if (path.extname(file) === '.zip') {
+// What ships, relative to the repo root. Anything not listed stays out of the
+// zip. Repo-specific: adjust these lists when porting to another plugin.
+const REQUIRED = [
+    'wp-soli-ticket-scanner.php',
+    'updater.php',
+    'uninstall.php',
+    'readme.md',
+    'includes',
+    'templates',
+    // Compiled and committed; test.yml fails when it drifts from src/.
+    'assets/css/scanner.css',
+    'assets/js/scanner.js',
+    'assets/js/admin-scanner-fields.js',
+    'assets/js/qr-scanner.min.js',
+    'assets/js/qr-scanner-worker.min.js',
+];
+const OPTIONAL = [
+    'LICENSE',
+    'languages',
+];
+
+// Never shipped, even inside a listed folder.
+const IGNORE = ['**/.DS_Store', '**/*.map', '**/node_modules/**'];
+
+fs.readdirSync(__dirname)
+    .filter(file => path.extname(file) === '.zip')
+    .forEach(file => {
         fs.unlinkSync(path.join(__dirname, file));
         console.log(`Deleted existing zip file: ${file}`);
-    }
-});
+    });
 
-// Step 2a: Read the README.md file
+// Case matters on Linux CI runners. This repo's file is lowercase readme.md.
 const readmeContent = fs.readFileSync(path.join(__dirname, 'readme.md'), 'utf8');
-
-// Step 2b: Extract Plugin Name using regex
 const pluginNameMatch = readmeContent.match(/~Plugin Name:\s*(.+?)~/);
-
 if (!pluginNameMatch) {
-    throw new Error('Could not find Plugin Name in readme.md');
+    throw new Error('Could not find ~Plugin Name: ...~ in readme.md');
+}
+const zipFileName = `${pluginNameMatch[1].trim()}.zip`;
+
+const missing = REQUIRED.filter(entry => !fs.existsSync(path.join(__dirname, entry)));
+if (missing.length) {
+    throw new Error(`Missing required package entries (did the build run?): ${missing.join(', ')}`);
 }
 
-const pluginName = pluginNameMatch[1].trim();
-
-// Step 3: Read .zipignore file for exclusion patterns
-const zipignorePath = path.join(__dirname, '.zipignore');
-let ignorePatterns = [];
-
-if (fs.existsSync(zipignorePath)) {
-    const zipignoreContent = fs.readFileSync(zipignorePath, 'utf8');
-    ignorePatterns = zipignoreContent
-        .split('\n')
-        .map(line => line.trim())
-        .filter(line => line && !line.startsWith('#'));
-}
-
-const zipFileName = `${pluginName}.zip`;
-const outputFilePath = path.join(__dirname, zipFileName);
-
-const output = fs.createWriteStream(outputFilePath);
+const output = fs.createWriteStream(path.join(__dirname, zipFileName));
 const archive = new ZipArchive({ zlib: { level: 9 } });
 
-// Log result
 output.on('close', () => {
-    console.log('---------------------------------');
-    console.log('BUILD SUCCESSFUL');
-    console.log(`${archive.pointer()} total bytes`);
-    console.log(`${zipFileName} has been created`);
-    console.log('---------------------------------');
+    console.log(`${zipFileName}: ${archive.pointer()} bytes`);
 });
-
-archive.on('error', function(err) {
+archive.on('error', err => {
     throw err;
 });
-
-archive.on('entry', function(entry) {
+archive.on('warning', err => {
+    throw err;
+});
+archive.on('entry', entry => {
     console.log(`Archiving file: ${entry.name}`);
 });
 
 archive.pipe(output);
 
-// Zip with exclusions from .zipignore
-archive.glob('**/*', {
-    cwd: __dirname,
-    ignore: ignorePatterns
-});
+for (const entry of [...REQUIRED, ...OPTIONAL]) {
+    const full = path.join(__dirname, entry);
+    if (!fs.existsSync(full)) {
+        continue;
+    }
+    if (fs.statSync(full).isDirectory()) {
+        archive.glob('**/*', { cwd: full, ignore: IGNORE, nodir: true }, { prefix: entry });
+    } else {
+        archive.file(full, { name: entry });
+    }
+}
 
 archive.finalize();

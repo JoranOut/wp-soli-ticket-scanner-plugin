@@ -140,6 +140,12 @@ working tree and does not build. Always run `npm run build` and commit `assets/`
 alongside any `src/` change — the `test` workflow rebuilds and fails if the two
 have drifted, and `nightly.yml`/`release.yml` build before packaging.
 
+`publish.js` ships only the files in its `REQUIRED` and `OPTIONAL` lists and
+fails when a required one is missing. A new PHP file, template or asset the
+plugin loads must be added there, or the release zip goes out without it.
+The release workflows install with `npm ci --ignore-scripts`; the build needs
+no install script.
+
 ### Testing
 
 ```bash
